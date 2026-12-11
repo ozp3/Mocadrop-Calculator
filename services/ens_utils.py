@@ -5,11 +5,10 @@ import requests
 from web3 import Web3
 from web3.exceptions import Web3Exception
 
-try:  # Raised by ENS for names that can never resolve (bad syntax etc.)
-    from ens.exceptions import ENSValidationError, InvalidName
-    INVALID_NAME_ERRORS = (InvalidName, ENSValidationError)
-except ImportError:  # pragma: no cover
-    INVALID_NAME_ERRORS = ()
+from ens.exceptions import ENSException, ENSValidationError, InvalidName, ResolverNotFound
+
+# Raised by ENS for names that can never resolve (bad syntax etc.)
+INVALID_NAME_ERRORS = (InvalidName, ENSValidationError)
 
 # Public RPC providers that need no API key (checked Dec 2026).
 # Override with a comma-separated ETH_RPC_URLS env var, e.g. a private RPC.
@@ -51,6 +50,13 @@ def resolve_ens_name(ens_name):
         except INVALID_NAME_ERRORS as e:
             print(f"[ENS] Invalid name {ens_name!r}: {e}")
             return {"success": False, "error": "Invalid ENS name."}
+        except ResolverNotFound as e:
+            print(f"[ENS] No resolver for {ens_name!r}: {e}")
+            return {"success": False, "error": "ENS name not found."}
+        except ENSException as e:
+            # Any other ENS-level error is about the name, not the provider.
+            print(f"[ENS] ENS error for {ens_name!r}: {e}")
+            return {"success": False, "error": "Could not resolve ENS name."}
         except PROVIDER_ERRORS as e:
             print(f"[ENS] Error using {rpc_url}: {e}")
             continue

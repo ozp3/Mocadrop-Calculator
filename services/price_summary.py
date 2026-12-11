@@ -1,6 +1,7 @@
 import os
 import json
 import time
+import tempfile
 import threading
 
 import requests
@@ -16,28 +17,26 @@ def save_cache(data):
     try:
         # Write to a temp file and rename, so other workers never read a
         # half-written cache.
-        tmp = f"{CACHE_FILE}.{os.getpid()}.tmp"
-        with open(tmp, "w") as f:
-            json.dump({
-                "timestamp": int(time.time()),
-                "data": data
-            }, f)
-        os.replace(tmp, CACHE_FILE)
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(CACHE_FILE), prefix="price_cache.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump({
+                    "timestamp": int(time.time()),
+                    "data": data
+                }, f)
+            os.replace(tmp, CACHE_FILE)
+        except BaseException:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+            raise
     except Exception as e:
         print(f"[ERROR] Failed to save cache: {e}")
 
 def load_cache():
     if not os.path.exists(CACHE_FILE):
-        print("[WARN] Cache file not found, creating default cache.")
-        default_data = {
-            "MOCA/USDT": {"price": "Unavailable"},
-            "MOCA/ETH": {"price": "Unavailable"},
-            "MOCA/BTC": {"price": "Unavailable"},
-            "MOCA/KRW": {"price": "Unavailable"},
-            "MOCAVERSE NFT FLOOR": {"price": "Unavailable"},
-            "MOCA NFT/MOCA": {"price": "Unavailable"}
-        }
-        save_cache(default_data)
+        # Nothing cached yet. Do not write a placeholder file: another worker
+        # may be writing fresh prices right now.
+        return None, None
 
     try:
         with open(CACHE_FILE, "r") as f:
@@ -140,15 +139,15 @@ def get_price_summary():
         if cached and cached_timestamp and _has_live_prices(cached) and time.time() - cached_timestamp < CACHE_TTL:
             return cached, cached_timestamp
         global _last_refresh_attempt
-        if cached and time.time() - _last_refresh_attempt < RETRY_AFTER:
-            # A refresh just failed or is stale-but-recent: serve what we have.
-            return cached, cached_timestamp or int(time.time())
+        if time.time() - _last_refresh_attempt < RETRY_AFTER:
+            # A refresh just failed: serve what we have instead of retrying.
+            return (cached or _empty_summary()), cached_timestamp or int(time.time())
         _last_refresh_attempt = time.time()
         return _refresh_price_summary(cached, cached_timestamp)
 
 
-def _refresh_price_summary(cached, cached_timestamp):
-    summary = {
+def _empty_summary():
+    return {
         "MOCA/USDT": {"price": "Unavailable"},
         "MOCA/ETH": {"price": "Unavailable"},
         "MOCA/BTC": {"price": "Unavailable"},
@@ -156,6 +155,10 @@ def _refresh_price_summary(cached, cached_timestamp):
         "MOCAVERSE NFT FLOOR": {"price": "Unavailable"},
         "MOCA NFT/MOCA": {"price": "Unavailable"}
     }
+
+
+def _refresh_price_summary(cached, cached_timestamp):
+    summary = _empty_summary()
 
     try:
         print("[INFO] Trying API 1 (Public Request)")

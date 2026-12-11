@@ -71,7 +71,7 @@ def get_pool_data(project_url):
 
         # Mode kontrolü: fixed ise tierConfig verisini de al
         mode = data.get("mode", "flexible")
-        tier_config = data.get("tierConfig", []) if mode == "fixed" else []
+        tier_config = _clean_tier_config(data.get("tierConfig", [])) if mode == "fixed" else []
 
         return {
             "staking_power_burnt": staking_power_burnt,
@@ -87,6 +87,24 @@ def get_pool_data(project_url):
             "mode": "flexible",
             "tier_config": [],
         }
+
+def _clean_tier_config(raw):
+    """Keep only well-formed tiers (dicts with a numeric tokenAllocation).
+    Valid tiers are returned unchanged, so formatting and math stay the same."""
+    if not isinstance(raw, list):
+        if raw:
+            print("Malformed tierConfig: not a list")
+        return []
+    tiers = []
+    for tier in raw:
+        try:
+            float(tier["tokenAllocation"])
+        except (KeyError, TypeError, ValueError):
+            print(f"Skipping malformed tier: {tier!r:.120}")
+            continue
+        tiers.append(tier)
+    return tiers
+
 
 def check_deadline(registration_end_date):
     """

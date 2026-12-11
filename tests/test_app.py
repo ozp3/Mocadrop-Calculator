@@ -143,6 +143,44 @@ class RouteTests(unittest.TestCase):
         with mock.patch("requests.get", side_effect=AssertionError("cache should be used")):
             self.assertEqual(self.client.get("/").status_code, 200)
 
+    def _fixed_with_tiers(self, tier_config):
+        pools = dict(POOLS, fixie=dict(POOLS["fixie"], tierConfig=tier_config))
+
+        def get(url, *args, **kwargs):
+            if url == f"{API}/mocadrop/projects/fixie":
+                return FakeResponse(pools["fixie"])
+            return fake_get(url, *args, **kwargs)
+
+        with mock.patch("requests.get", side_effect=get):
+            return self.client.post("/calculator?project=Fixie", data={"custom_price": "2", "calculate_fixed": ""})
+
+    def test_malformed_tier_config_string(self):
+        r = self._fixed_with_tiers("not-a-list")
+        self.assertEqual(r.status_code, 200)
+
+    def test_malformed_tier_config_non_dict_items(self):
+        r = self._fixed_with_tiers(["junk", 3, POOLS["fixie"]["tierConfig"][0]])
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("2469.14", text(r))  # the valid tier is still calculated
+
+    def test_malformed_tier_config_null_allocation(self):
+        tiers = [{"tier": 1, "minPower": "1", "lots": 1, "tokenAllocation": None}, POOLS["fixie"]["tierConfig"][1]]
+        r = self._fixed_with_tiers(tiers)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("199.80", text(r))
+
+    def test_missing_cache_file_is_not_created_by_reads(self):
+        self.assertEqual(price_summary.load_cache(), (None, None))
+        self.assertFalse(os.path.exists(price_summary.CACHE_FILE))
+
+    def test_unexpected_ens_error_is_clean(self):
+        from ens.exceptions import ENSException
+
+        with mock.patch("services.ens_utils.Web3") as w3cls:
+            w3cls.return_value.ens.address.side_effect = ENSException("boom")
+            from services.ens_utils import resolve_ens_name
+            self.assertEqual(resolve_ens_name("x.eth"), {"success": False, "error": "Could not resolve ENS name."})
+
 
 if __name__ == "__main__":
     unittest.main()

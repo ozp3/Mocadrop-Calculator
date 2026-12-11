@@ -100,7 +100,7 @@ def setup_routes(app):
                 for tier in tier_config:
                     tokens_per_slot = float(tier.get("tokenAllocation", 0))
                     tier["expected_reward"] = round(tokens_per_slot * custom_price, 2)
-            except ValueError:
+            except (ValueError, TypeError, AttributeError):
                 custom_price = None
 
         tokens_offered = selected_project.get("tokensOffered", "0")
