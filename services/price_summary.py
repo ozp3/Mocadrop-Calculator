@@ -55,17 +55,39 @@ HTTP_HEADERS = {
 }
 
 
-def safe_get(url, params=None, headers=None, timeout=8):
+REQUEST_TIMEOUT = 5  # seconds per provider request
+REFRESH_BUDGET = 12  # seconds for a whole refresh (gunicorn kills at 30)
+
+
+def _timeout(deadline):
+    """Per-request timeout within the refresh budget; None if it is spent."""
+    if deadline is None:
+        return REQUEST_TIMEOUT
+    remaining = deadline - time.monotonic()
+    return min(REQUEST_TIMEOUT, remaining) if remaining >= 1 else None
+
+
+def fetch_json(url, params=None, headers=None, deadline=None):
+    """(json, http_status). Never logs headers, so keys stay out of logs."""
+    timeout = _timeout(deadline)
+    if timeout is None:
+        print(f"[WARN] Refresh budget spent; skipping {url}")
+        return None, None
     try:
         res = requests.get(url, params=params, headers=headers, timeout=timeout)
         res.raise_for_status()
-        return res.json()
+        return res.json(), res.status_code
     except requests.HTTPError as e:
-        status = e.response.status_code if e.response is not None else e
-        print(f"[ERROR] Request failed for {url}: HTTP {status}")
+        status = e.response.status_code if e.response is not None else None
+        print(f"[ERROR] Request failed for {url}: HTTP {status if status is not None else e}")
+        return None, status
     except Exception as e:
         print(f"[ERROR] Request failed for {url}: {type(e).__name__}")
-    return None
+        return None, None
+
+
+def safe_get(url, params=None, headers=None, deadline=None):
+    return fetch_json(url, params=params, headers=headers, deadline=deadline)[0]
 
 
 COINGECKO_URL = "https://api.coingecko.com/api/v3/simple/price"
@@ -80,37 +102,47 @@ def _coingecko_complete(data):
             and data["mocaverse"].get("usd"))
 
 
-def get_prices_public():
+def _coingecko_key():
+    return (COINGECKO_API_KEY or "").strip()
+
+
+def get_prices_public(deadline=None):
     # Public API request without the API key
-    return safe_get(COINGECKO_URL, params=COINGECKO_PARAMS, headers=dict(HTTP_HEADERS))
+    return safe_get(COINGECKO_URL, params=COINGECKO_PARAMS, headers=dict(HTTP_HEADERS), deadline=deadline)
 
 
-def get_prices_with_key():
-    if not COINGECKO_API_KEY:
+def get_prices_with_key(deadline=None):
+    key = _coingecko_key()
+    if not key:
         print("[WARN] COINGECKO_API_KEY is not set; skipping keyed CoinGecko request.")
         return None
     headers = dict(HTTP_HEADERS)
-    headers["x-cg-demo-api-key"] = COINGECKO_API_KEY.strip()
-    return safe_get(COINGECKO_URL, params=COINGECKO_PARAMS, headers=headers)
+    headers["x-cg-demo-api-key"] = key
+    data, status = fetch_json(COINGECKO_URL, params=COINGECKO_PARAMS, headers=headers, deadline=deadline)
+    if status in (401, 403):
+        print(f"[WARN] CoinGecko rejected COINGECKO_API_KEY (HTTP {status}): the key may be invalid, "
+              "or a Pro key used against the Demo endpoint.")
+    return data
 
 
-def get_prices():
+def get_prices(deadline=None):
     """CoinGecko prices. The keyless endpoint is rate limited per IP and shared
     host IPs (Render) hit that limit, so the key is tried first when set."""
-    order = (get_prices_with_key, get_prices_public) if COINGECKO_API_KEY else (get_prices_public,)
+    order = (get_prices_with_key, get_prices_public) if _coingecko_key() else (get_prices_public,)
     for fetch in order:
-        data = fetch()
+        data = fetch(deadline)
         if _coingecko_complete(data):
             return data
     return None
 
 
-def get_moca_nft_floor_price_eth():
+def get_moca_nft_floor_price_eth(deadline=None):
     headers = dict(HTTP_HEADERS)
-    if OPENSEA_API_KEY:
-        headers["x-api-key"] = OPENSEA_API_KEY.strip()
+    key = (OPENSEA_API_KEY or "").strip()
+    if key:
+        headers["x-api-key"] = key
     data = safe_get("https://api.opensea.io/api/v2/collections/mocaverse/stats",
-                    headers=headers)
+                    headers=headers, deadline=deadline)
     if isinstance(data, dict) and isinstance(data.get("total"), dict) and data["total"].get("floor_price"):
         return data["total"]["floor_price"]
     print("[WARN] NFT floor_price not found in response.")
@@ -122,12 +154,13 @@ _last_refresh_attempt = 0.0  # per worker; limits retries while APIs are down
 RETRY_AFTER = 60  # seconds
 
 
+def _row_live(row):
+    return isinstance(row, dict) and row.get("price") not in (None, "", "Unavailable")
+
+
 def _has_live_prices(summary):
-    """True if the cached summary holds at least one real price."""
-    return any(
-        isinstance(v, dict) and v.get("price") not in (None, "", "Unavailable")
-        for v in (summary or {}).values()
-    )
+    """True if the summary holds at least one real price."""
+    return any(_row_live(v) for v in (summary or {}).values())
 
 
 def get_price_summary():
@@ -167,12 +200,13 @@ def _refresh_price_summary(cached, cached_timestamp):
     leaves only the rows that depend on it Unavailable."""
     summary = _empty_summary()
     try:
-        prices = get_prices() or {}
+        deadline = time.monotonic() + REFRESH_BUDGET
+        prices = get_prices(deadline) or {}
         eth_usd = prices.get("ethereum", {}).get("usd")
         btc_usd = prices.get("bitcoin", {}).get("usd")
         moca_usd = prices.get("mocaverse", {}).get("usd")
         moca_krw = prices.get("mocaverse", {}).get("krw")
-        nft_floor = get_moca_nft_floor_price_eth()
+        nft_floor = get_moca_nft_floor_price_eth(deadline)
 
         if moca_usd:
             summary["MOCA/USDT"]["price"] = f"{moca_usd:.4f}"
@@ -189,13 +223,24 @@ def _refresh_price_summary(cached, cached_timestamp):
     except Exception as e:
         print(f"[ERROR] get_price_summary failed: {type(e).__name__}: {e}")
 
-    if _has_live_prices(summary):
+    now = int(time.time())
+    fresh = _has_live_prices(summary)
+    for pair, row in summary.items():
+        if _row_live(row):
+            row["updated"] = now
+        else:
+            # Keep the last good value of a row whose provider failed this time.
+            old = (cached or {}).get(pair)
+            if _row_live(old):
+                summary[pair] = dict(old)
+
+    if fresh:
         save_cache(summary)
-        return summary, int(time.time())
+        return summary, now
     print("[WARN] No live prices from any provider; serving cached summary")
     if cached:
-        return cached, cached_timestamp or int(time.time())
-    return summary, int(time.time())
+        return cached, cached_timestamp or now
+    return summary, now
 
 
 def get_last_updated_string():
