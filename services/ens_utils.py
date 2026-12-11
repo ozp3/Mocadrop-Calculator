@@ -1,58 +1,86 @@
-from web3 import Web3
+import os
+import time
 
-def resolve_ens_name(ens_name, provider_url="https://rpc.ankr.com/eth"):
+import requests
+from web3 import Web3
+from web3.exceptions import Web3Exception
+
+from ens.exceptions import ENSException, ENSValidationError, InvalidName, ResolverNotFound
+
+# Raised by ENS for names that can never resolve (bad syntax etc.)
+INVALID_NAME_ERRORS = (InvalidName, ENSValidationError)
+
+# Public RPC providers that need no API key (checked Dec 2026).
+# Override with a comma-separated ETH_RPC_URLS env var, e.g. a private RPC.
+DEFAULT_RPC_LIST = [
+    "https://ethereum-rpc.publicnode.com",
+    "https://eth.drpc.org",
+    "https://rpc.mevblocker.io",
+    "https://1rpc.io/eth",
+]
+RPC_LIST = [u.strip() for u in os.getenv("ETH_RPC_URLS", "").split(",") if u.strip()] or DEFAULT_RPC_LIST
+
+# Keep ENS lookups well inside gunicorn's default 30 s worker timeout.
+RPC_TIMEOUT = 5  # seconds per request
+TOTAL_BUDGET = 15  # seconds for all providers together
+
+# Failures that say "this provider is unusable", so the next one is tried.
+PROVIDER_ERRORS = (requests.exceptions.RequestException, Web3Exception, ValueError, OSError)
+
+
+def resolve_ens_name(ens_name):
     """
-    Resolves an ENS name to an EVM address using Web3.
+    Resolve an ENS name, failing over to the next RPC provider only when a
+    provider is unreachable or errors. A definitive "no address" answer stops
+    the search, as every provider would give the same answer.
 
     :param ens_name: str, ENS name (e.g., vitalik.eth)
-    :param provider_url: str, Ethereum RPC URL
-    :return: dict, success status and resolved EVM address or error message
+    :return: dict with success status and address or error message
     """
-    try:
-        # Connect to Ethereum node
-        w3 = Web3(Web3.HTTPProvider(provider_url))
+    deadline = time.monotonic() + TOTAL_BUDGET
+    for rpc_url in RPC_LIST:
+        remaining = deadline - time.monotonic()
+        if remaining <= 1:
+            print("[ENS] Time budget exhausted")
+            break
+        try:
+            print(f"[ENS] Trying provider: {rpc_url}")
+            w3 = Web3(Web3.HTTPProvider(rpc_url, request_kwargs={"timeout": min(RPC_TIMEOUT, remaining)}))
+            resolved = w3.ens.address(ens_name)
+        except INVALID_NAME_ERRORS as e:
+            print(f"[ENS] Invalid name {ens_name!r}: {e}")
+            return {"success": False, "error": "Invalid ENS name."}
+        except ResolverNotFound as e:
+            print(f"[ENS] No resolver for {ens_name!r}: {e}")
+            return {"success": False, "error": "ENS name not found."}
+        except ENSException as e:
+            # Any other ENS-level error is about the name, not the provider.
+            print(f"[ENS] ENS error for {ens_name!r}: {e}")
+            return {"success": False, "error": "Could not resolve ENS name."}
+        except PROVIDER_ERRORS as e:
+            print(f"[ENS] Error using {rpc_url}: {e}")
+            continue
 
-        # Check if the provider is connected
-        if not w3.provider.is_connected():
-            raise ConnectionError("Unable to connect to Ethereum network.")
+        if resolved:
+            print(f"[ENS] Success with provider: {rpc_url}")
+            return {"success": True, "address": resolved, "provider": rpc_url}
+        print(f"[ENS] {ens_name} has no address record")
+        return {"success": False, "error": "ENS name not found."}
 
-        # Activate ENS resolution
-        if not hasattr(w3, 'ens'):
-            raise AttributeError("ENS resolution is not supported by this provider.")
+    return {"success": False, "error": "No provider could resolve ENS."}
 
-        # Resolve ENS to EVM address
-        resolved_address = w3.ens.address(ens_name)
-        if resolved_address:
-            return {"success": True, "address": resolved_address}
-        else:
-            return {"success": False, "error": f"No EVM address found for ENS name: {ens_name}"}
 
-    except Exception as e:
-        return {"success": False, "error": f"Error resolving ENS name: {str(e)}"}
-
-def resolve_ens_or_evm_address(input_value, provider_url="https://rpc.ankr.com/eth"):
+def resolve_ens_or_evm_address(input_value):
     """
-    Resolves ENS name to EVM address or validates the EVM address if provided.
+    Resolves ENS name or validates EVM address.
 
     :param input_value: str, ENS name (e.g., vitalik.eth) or EVM address
-    :param provider_url: str, Ethereum node provider URL
-    :return: dict, success status and resolved EVM address or error message
+    :return: dict with success status and address or error message
     """
-    try:
-        w3 = Web3(Web3.HTTPProvider(provider_url))
-        if not w3.provider.is_connected():
-            return {"success": False, "error": "Unable to connect to Ethereum network."}
+    if input_value.endswith(".eth"):
+        return resolve_ens_name(input_value)
 
-        # Check if input is an ENS name
-        if input_value.endswith(".eth"):
-            return resolve_ens_name(input_value, provider_url)
+    if Web3.is_address(input_value):
+        return {"success": True, "type": "EVM", "address": input_value}
 
-        # Validate EVM address
-        elif w3.is_address(input_value):
-            return {"success": True, "type": "EVM", "address": input_value}
-
-        # Invalid input
-        return {"success": False, "error": "Invalid input. Please enter a valid ENS name or EVM address."}
-
-    except Exception as e:
-        return {"success": False, "error": f"Error resolving ENS/EVM address: {str(e)}"}
+    return {"success": False, "error": "Invalid ENS or EVM address."}

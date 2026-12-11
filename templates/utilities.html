@@ -1,0 +1,60 @@
+{% extends "base.html" %}
+
+{% block title %}Utilities{% endblock %}
+{% block page_id %}utilities{% endblock %}
+
+{% block background %}
+         <div class="background-image" style="background-image: url('https://www.mocaverse.xyz/static/media/moca-id-background.cc2dc598ddf849750787.png');"></div>
+{% endblock %}
+
+{% block hero %}
+            <p class="eyebrow">Wallet lookup · EVM or ENS</p>
+            <h1 class="hero-title"><span class="shimmer">MOCA STAKING PROFILE</span></h1>
+{% endblock %}
+
+{% block content %}
+         <div class="calc-layout">
+            <section class="lg card reveal" data-lg="card" aria-labelledby="addr-title">
+               <form method="POST" action="{{ url_for('utilities') }}" class="form-row">
+                  <h3 id="addr-title" class="card-title"><label for="evm_address">Enter EVM or ENS Address</label></h3>
+                  <div class="input-row">
+                     <input
+                        type="text"
+                        name="evm_address"
+                        id="evm_address"
+                        class="field"
+                        placeholder="0x... or example.eth"
+                        autocomplete="off"
+                        spellcheck="false"
+                        required
+                        />
+                     <button type="submit" name="fetch_wallet_data" class="lg lg--pill btn btn--primary" data-lg="pill">Get Profile</button>
+                  </div>
+               </form>
+            </section>
+
+            {% if wallet_data and wallet_data.error is not defined %}
+            <section class="lg card reveal" data-lg="card" aria-labelledby="wallet-title" role="status">
+               <h3 id="wallet-title" class="card-title">Wallet Information</h3>
+               <p class="addr"><strong>EVM Address:</strong> <span class="mono">{{ request.form.get('evm_address', '') }}</span></p>
+               <dl class="stats stats--3">
+                  <div class="stat"><dt>Tier</dt><dd>{{ wallet_data.tier }}</dd></div>
+                  <div class="stat"><dt>SP Balance</dt><dd>{{ wallet_data.balance }}</dd></div>
+                  <div class="stat"><dt>Base SP Rate/Day</dt><dd>{{ wallet_data.baseRatePerDay }}</dd></div>
+                  <div class="stat"><dt>Boost SP Rate/Day</dt><dd>{{ wallet_data.boostRatePerDay }}</dd></div>
+                  <div class="stat"><dt>Total Boost %</dt><dd>{{ wallet_data.totalBoostPercent }}%</dd></div>
+                  <div class="stat"><dt>Total SP Generated</dt><dd>{{ wallet_data.totalGenerated }}</dd></div>
+                  {% set base_rate = wallet_data.baseRatePerDay | replace(',', '') |
+                  float %} {% set moca_staked = base_rate / 0.0864 %}
+                  <div class="stat stat--hero"><dt>Total MOCA Staked</dt><dd>{{ '%.2f'|format(moca_staked) }}</dd></div>
+               </dl>
+            </section>
+            {% elif wallet_data and wallet_data.error %}
+            <section class="lg card reveal" data-lg="card">
+               <p class="msg msg--error" role="alert">
+                  {{ wallet_data.error }}
+               </p>
+            </section>
+            {% endif %}
+         </div>
+{% endblock %}

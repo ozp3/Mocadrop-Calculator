@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en">
+   <head>
+      {% block analytics %}{% endblock %}
+      <meta charset="UTF-8" />
+      <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+      <meta name="theme-color" content="#0b0820" />
+      <meta name="color-scheme" content="dark" />
+      <title>{% block title %}Mocaverse Tools{% endblock %}</title>
+      <meta name="description" content="{% block description %}MocaDrop reward calculator, live MOCA market summary and Moca staking profile lookup.{% endblock %}" />
+      <meta property="og:type" content="website" />
+      <meta property="og:site_name" content="Mocaverse Tools" />
+      <meta property="og:title" content="{{ self.title() }}" />
+      <meta property="og:description" content="{{ self.description() }}" />
+      <meta name="twitter:card" content="summary" />
+      <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%23f472b6'/%3E%3Cstop offset='1' stop-color='%238b5cf6'/%3E%3C/linearGradient%3E%3C/defs%3E%3Ccircle cx='16' cy='16' r='14' fill='url(%23g)'/%3E%3C/svg%3E" />
+      <link rel="stylesheet" href="{{ url_for('static', filename='dist/app.css') }}" />
+      <script>
+         document.documentElement.classList.add("js");
+      </script>
+      {% block head_extra %}{% endblock %}
+   </head>
+   <body class="page-{% block page_id %}home{% endblock %}">
+      <a class="skip-link" href="#main">Skip to content</a>
+
+      <!-- Background: animated aurora + optional page media -->
+      <div class="scene" aria-hidden="true">
+         <div class="aurora">
+            <span class="blob blob--pink"></span>
+            <span class="blob blob--violet"></span>
+            <span class="blob blob--cyan"></span>
+            <span class="blob blob--amber"></span>
+         </div>
+         {% block background %}{% endblock %}
+         <div class="scene-shade"></div>
+         <div class="grain"></div>
+      </div>
+      <div class="cursor-glow" aria-hidden="true"></div>
+
+      <!-- Top bar -->
+      <header class="topbar reveal">
+         <a class="brand lg lg--pill" data-lg="pill" href="{{ url_for('index') }}" aria-label="Mocaverse Tools home">
+            <span class="brand-dot" aria-hidden="true"></span>
+            <span class="brand-text">MOCAVERSE<span class="brand-thin">TOOLS</span></span>
+         </a>
+
+         <nav class="nav lg lg--pill" data-lg="pill" aria-label="Main">
+            <a href="{{ url_for('index') }}" class="nav-link{% if request.endpoint == 'index' %} is-active{% endif %}"{% if request.endpoint == 'index' %} aria-current="page"{% endif %}>HOME</a>
+            <a href="{{ url_for('calculator') }}" class="nav-link{% if request.endpoint in ['calculator', 'result'] %} is-active{% endif %}"{% if request.endpoint == 'calculator' %} aria-current="page"{% endif %}>CALCULATOR</a>
+            <a href="{{ url_for('utilities') }}" class="nav-link{% if request.endpoint == 'utilities' %} is-active{% endif %}"{% if request.endpoint == 'utilities' %} aria-current="page"{% endif %}>UTILITIES</a>
+            <span class="nav-indicator" aria-hidden="true"></span>
+         </nav>
+
+      </header>
+
+      <main id="main" class="page">
+         <section class="hero reveal">
+            {% block hero %}{% endblock %}
+         </section>
+
+         {% block content %}{% endblock %}
+      </main>
+
+      <footer class="site-footer reveal">
+         <a class="lg lg--pill footer-pill" data-lg="pill" href="https://linktr.ee/0xozp" target="_blank" rel="noopener">
+            Made by <strong>@0xozp</strong>
+         </a>
+      </footer>
+
+      <script type="module" src="{{ url_for('static', filename='dist/app.js') }}"></script>
+      {% block scripts %}{% endblock %}
+   </body>
+</html>
