@@ -3,6 +3,7 @@ import json
 import time
 import tempfile
 import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import requests
 from datetime import datetime, timezone
@@ -195,18 +196,124 @@ def _empty_summary():
     }
 
 
+# Fallback prices from public, keyless exchange tickers. They are used only for
+# the inputs CoinGecko did not return. Each input tries its sources in order.
+def _positive(value):
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return None
+    return v if v > 0 else None
+
+
+def _gate_last(pair):
+    def fetch(deadline):
+        data = safe_get("https://api.gateio.ws/api/v4/spot/tickers", params={"currency_pair": pair},
+                        headers=dict(HTTP_HEADERS), deadline=deadline)
+        if isinstance(data, list) and data and isinstance(data[0], dict):
+            return _positive(data[0].get("last"))
+        return None
+    return ("gate", fetch)
+
+
+def _bybit_last(symbol):
+    def fetch(deadline):
+        data = safe_get("https://api.bybit.com/v5/market/tickers", params={"category": "spot", "symbol": symbol},
+                        headers=dict(HTTP_HEADERS), deadline=deadline)
+        try:
+            return _positive(data["result"]["list"][0]["lastPrice"])
+        except (TypeError, KeyError, IndexError):
+            return None
+    return ("bybit", fetch)
+
+
+def _upbit_krw(market):
+    def fetch(deadline):
+        data = safe_get("https://api.upbit.com/v1/ticker", params={"markets": market},
+                        headers=dict(HTTP_HEADERS), deadline=deadline)
+        if isinstance(data, list) and data and isinstance(data[0], dict):
+            return _positive(data[0].get("trade_price"))
+        return None
+    return ("upbit", fetch)
+
+
+def _bithumb_krw(pair):
+    def fetch(deadline):
+        data = safe_get(f"https://api.bithumb.com/public/ticker/{pair}", headers=dict(HTTP_HEADERS),
+                        deadline=deadline)
+        if isinstance(data, dict) and data.get("status") == "0000" and isinstance(data.get("data"), dict):
+            return _positive(data["data"].get("closing_price"))
+        return None
+    return ("bithumb", fetch)
+
+
+FALLBACK_SOURCES = {
+    "moca_usd": (_gate_last("MOCA_USDT"), _bybit_last("MOCAUSDT")),
+    "eth_usd": (_gate_last("ETH_USDT"), _bybit_last("ETHUSDT")),
+    "btc_usd": (_gate_last("BTC_USDT"), _bybit_last("BTCUSDT")),
+    "moca_krw": (_upbit_krw("KRW-MOCA"), _bithumb_krw("MOCA_KRW")),
+}
+
+
+def _first_fallback(name, deadline):
+    """(value, source) from the first exchange that answers for this input."""
+    for source, fetch in FALLBACK_SOURCES[name]:
+        try:
+            value = fetch(deadline)
+        except Exception as e:
+            print(f"[ERROR] Fallback {source} for {name} failed: {type(e).__name__}")
+            value = None
+        if value:
+            return value, source
+    return None, None
+
+
+def _coingecko_inputs(prices):
+    prices = prices if isinstance(prices, dict) else {}
+
+    def pick(coin, currency):
+        entry = prices.get(coin)
+        return _positive(entry.get(currency)) if isinstance(entry, dict) else None
+
+    return {
+        "moca_usd": pick("mocaverse", "usd"),
+        "eth_usd": pick("ethereum", "usd"),
+        "btc_usd": pick("bitcoin", "usd"),
+        "moca_krw": pick("mocaverse", "krw"),
+    }
+
+
+def _gather_inputs(deadline):
+    """CoinGecko, OpenSea and the exchange fallbacks run at the same time, so a
+    slow provider cannot use up the budget the others need. CoinGecko wins
+    for every input it returns; the exchanges fill only what it is missing."""
+    with ThreadPoolExecutor(max_workers=2 + len(FALLBACK_SOURCES)) as pool:
+        cg_future = pool.submit(get_prices, deadline)
+        nft_future = pool.submit(get_moca_nft_floor_price_eth, deadline)
+        fb_futures = {name: pool.submit(_first_fallback, name, deadline) for name in FALLBACK_SOURCES}
+        inputs = _coingecko_inputs(cg_future.result())
+        sources = {name: "coingecko" for name, value in inputs.items() if value}
+        for name, future in fb_futures.items():
+            value, source = future.result()
+            if not inputs.get(name) and value:
+                inputs[name], sources[name] = value, source
+        nft_floor = nft_future.result()
+    print("[INFO] Price sources: " + ", ".join(f"{name}={sources.get(name, 'none')}" for name in FALLBACK_SOURCES)
+          + f", nft_floor={'opensea' if nft_floor else 'none'}")
+    return inputs, nft_floor
+
+
 def _refresh_price_summary(cached, cached_timestamp):
     """Each row is filled on its own: one failing provider or missing field
     leaves only the rows that depend on it Unavailable."""
     summary = _empty_summary()
     try:
         deadline = time.monotonic() + REFRESH_BUDGET
-        prices = get_prices(deadline) or {}
-        eth_usd = prices.get("ethereum", {}).get("usd")
-        btc_usd = prices.get("bitcoin", {}).get("usd")
-        moca_usd = prices.get("mocaverse", {}).get("usd")
-        moca_krw = prices.get("mocaverse", {}).get("krw")
-        nft_floor = get_moca_nft_floor_price_eth(deadline)
+        inputs, nft_floor = _gather_inputs(deadline)
+        eth_usd = inputs["eth_usd"]
+        btc_usd = inputs["btc_usd"]
+        moca_usd = inputs["moca_usd"]
+        moca_krw = inputs["moca_krw"]
 
         if moca_usd:
             summary["MOCA/USDT"]["price"] = f"{moca_usd:.4f}"

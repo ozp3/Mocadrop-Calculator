@@ -14,7 +14,8 @@ live MOCA market summary and Moca staking profile lookup (EVM or ENS address).
 | Quality | ESLint (typescript-eslint strict) · Prettier · `tsc --noEmit` · GitHub Actions CI |
 
 All calculations and upstream API calls (Mocaverse staking API, CoinGecko,
-OpenSea, Ethereum RPC for ENS) run on the server; API keys never reach the browser.
+OpenSea, Ethereum RPC for ENS, and the keyless public price tickers of Gate.io,
+Bybit, Upbit and Bithumb used when CoinGecko is unavailable) run on the server; API keys never reach the browser.
 
 ## Run locally
 
@@ -53,7 +54,7 @@ Set these in `.env` locally and in the hosting panel in production
 
 | Variable | Used for |
 | --- | --- |
-| `COINGECKO_API_KEY` | Fallback when the public CoinGecko endpoint is rate-limited |
+| `COINGECKO_API_KEY` | Tried before the public CoinGecko endpoint, which is rate-limited per IP |
 | `OPENSEA_API_KEY` | Mocaverse NFT floor (Market Summary); public request is tried first |
 | `ETH_RPC_URLS` | Comma-separated Ethereum RPC URLs for ENS resolution (defaults to keyless public RPCs) |
 
