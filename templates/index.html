@@ -80,5 +80,11 @@
                {{ last_updated }}
             </p>
             {% endif %}
+            {% if data_sources %}
+            <p class="data-sources">
+               Data sources:
+               {% for label, url in data_sources %}<a href="{{ url }}" target="_blank" rel="noopener noreferrer">{{ label }}</a>{% if not loop.last %} · {% endif %}{% endfor %}
+            </p>
+            {% endif %}
          </section>
 {% endblock %}

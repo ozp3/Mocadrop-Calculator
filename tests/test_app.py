@@ -53,23 +53,18 @@ class FakeResponse:
         return self._payload
 
 
-# Exchange fallback prices differ from the CoinGecko fixture so tests can tell
-# which source filled a row.
+# Fallback prices differ from the CoinGecko fixture so tests can tell which
+# source filled a row.
 GATE = {"MOCA_USDT": "0.2", "ETH_USDT": "4000", "BTC_USDT": "100000"}
-BYBIT = {"MOCAUSDT": "0.25", "ETHUSDT": "5000", "BTCUSDT": "125000"}
+FX = {"result": "success", "base_code": "USD", "rates": {"USD": 1, "KRW": 1500}}
 
 
 def fake_exchange(url, params):
     if url == "https://api.gateio.ws/api/v4/spot/tickers":
         pair = params.get("currency_pair")
         return FakeResponse([{"currency_pair": pair, "last": GATE[pair]}])
-    if url == "https://api.bybit.com/v5/market/tickers":
-        sym = params.get("symbol")
-        return FakeResponse({"retCode": 0, "result": {"list": [{"symbol": sym, "lastPrice": BYBIT[sym]}]}})
-    if url == "https://api.upbit.com/v1/ticker":
-        return FakeResponse([{"market": params.get("markets"), "trade_price": 280.0}])
-    if url == "https://api.bithumb.com/public/ticker/MOCA_KRW":
-        return FakeResponse({"status": "0000", "data": {"closing_price": "300"}})
+    if url == "https://open.er-api.com/v6/latest/USD":
+        return FakeResponse(FX)
     return None
 
 
@@ -107,6 +102,7 @@ class RouteTests(unittest.TestCase):
             mock.patch("requests.get", side_effect=fake_get),
             mock.patch.object(price_summary, "CACHE_FILE", os.path.join(tmp.name, "cache.json")),
             mock.patch.object(price_summary, "_last_refresh_attempt", 0.0),
+            mock.patch.object(price_summary, "_fx_cache", None),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -209,52 +205,54 @@ class RouteTests(unittest.TestCase):
 
         with mock.patch.object(price_summary, "COINGECKO_API_KEY", ""):
             s = self._summary_with(get)
-        # CoinGecko refused: every CoinGecko row is filled from the exchanges.
+        # CoinGecko refused: every CoinGecko row is filled from the fallbacks.
         self.assertEqual(s["MOCA/USDT"]["price"], "0.2000")  # Gate.io
         self.assertEqual(s["MOCA/ETH"]["price"], "0.00005000")  # 0.2 / 4000
         self.assertEqual(s["MOCA/BTC"]["price"], "0.0000020000")  # 0.2 / 100000
-        self.assertEqual(s["MOCA/KRW"]["price"], "280.00")  # Upbit
+        self.assertEqual(s["MOCA/KRW"]["price"], "300.00")  # 0.2 * 1500 USD/KRW
         self.assertEqual(s["MOCAVERSE NFT FLOOR"]["price"], "1.5000 ETH")
         self.assertEqual(s["MOCA NFT/MOCA"]["price"], "30000.00")  # 1.5 * 4000 / 0.2
+        self.assertEqual([label for label, _ in price_summary.sources_used(s)],
+                         ["OpenSea", "Gate.io", "Rates By Exchange Rate API"])
 
-    def test_coingecko_values_win_over_exchanges(self):
-        s = self._summary_with(fake_get)
+    def test_coingecko_up_skips_fallbacks(self):
+        called = []
+
+        def get(url, *args, **kwargs):
+            called.append(url)
+            return fake_get(url, *args, **kwargs)
+
+        s = self._summary_with(get)
         self.assertEqual(s["MOCA/USDT"]["price"], "0.1000")
         self.assertEqual(s["MOCA/KRW"]["price"], "140.00")
+        self.assertFalse([u for u in called if "gateio" in u or "er-api" in u])
+        self.assertEqual([label for label, _ in price_summary.sources_used(s)], ["Powered by CoinGecko", "OpenSea"])
 
     def test_coingecko_missing_field_is_filled_per_input(self):
-        def get(url, *args, **kwargs):
+        called = []
+
+        def get(url, *args, params=None, **kwargs):
+            called.append((url, (params or {}).get("currency_pair")))
             if "coingecko" in url:
                 return FakeResponse({"ethereum": {"usd": 3000}, "mocaverse": {"usd": 0.1}, "bitcoin": {}})
-            return fake_get(url, *args, **kwargs)
+            return fake_get(url, *args, params=params, **kwargs)
 
         s = self._summary_with(get)
         self.assertEqual(s["MOCA/USDT"]["price"], "0.1000")  # CoinGecko
         self.assertEqual(s["MOCA/ETH"]["price"], "0.00003333")  # CoinGecko ETH
         self.assertEqual(s["MOCA/BTC"]["price"], "0.0000010000")  # 0.1 / Gate BTC 100000
-        self.assertEqual(s["MOCA/KRW"]["price"], "280.00")  # Upbit
-
-    def test_second_exchange_used_when_first_fails(self):
-        def get(url, *args, **kwargs):
-            if "coingecko" in url or "gateio" in url or "upbit" in url:
-                return FakeResponse({}, status=503)
-            return fake_get(url, *args, **kwargs)
-
-        s = self._summary_with(get)
-        self.assertEqual(s["MOCA/USDT"]["price"], "0.2500")  # Bybit
-        self.assertEqual(s["MOCA/ETH"]["price"], "0.00005000")  # 0.25 / 5000
-        self.assertEqual(s["MOCA/KRW"]["price"], "300.00")  # Bithumb
+        self.assertEqual(s["MOCA/KRW"]["price"], "150.00")  # CoinGecko MOCA/USD * 1500
+        gate_pairs = [pair for url, pair in called if "gateio" in url]
+        self.assertEqual(gate_pairs, ["BTC_USDT"])  # only the missing input
 
     def test_unlisted_answers_are_not_prices(self):
         def get(url, *args, **kwargs):
-            if "coingecko" in url or "upbit" in url:
+            if "coingecko" in url:
                 return FakeResponse({}, status=404)
             if "gateio" in url:
                 return FakeResponse([{"last": "0"}])
-            if "bybit" in url:
-                return FakeResponse({"retCode": 10001, "result": {"list": []}})
-            if "bithumb" in url:
-                return FakeResponse({"status": "5500", "message": "not listed"})
+            if "er-api" in url:
+                return FakeResponse({"result": "error", "error-type": "unsupported-code"})
             return fake_get(url, *args, **kwargs)
 
         s = self._summary_with(get)
@@ -262,30 +260,61 @@ class RouteTests(unittest.TestCase):
             self.assertEqual(s[pair]["price"], "Unavailable", pair)
         self.assertEqual(s["MOCAVERSE NFT FLOOR"]["price"], "1.5000 ETH")
 
-    def test_krw_sources_down_only_blanks_krw(self):
+    def test_fx_down_only_blanks_krw(self):
         def get(url, *args, **kwargs):
-            if "coingecko" in url or "upbit" in url or "bithumb" in url:
-                return FakeResponse({}, status=451)
+            if "coingecko" in url or "er-api" in url:
+                return FakeResponse({}, status=429)
             return fake_get(url, *args, **kwargs)
 
         s = self._summary_with(get)
         self.assertEqual(s["MOCA/KRW"]["price"], "Unavailable")
         self.assertEqual(s["MOCA/USDT"]["price"], "0.2000")
 
-    def test_key_is_used_first_when_set(self):
+    def test_fx_rate_is_cached(self):
         calls = []
 
-        def get(url, *args, headers=None, **kwargs):
+        def get(url, *args, **kwargs):
+            if "er-api" in url:
+                calls.append(url)
             if "coingecko" in url:
-                calls.append(bool(headers and headers.get("x-cg-demo-api-key")))
-                if not calls[-1]:
-                    return FakeResponse({}, status=429)
-            return fake_get(url, *args, headers=headers, **kwargs)
+                return FakeResponse({}, status=429)
+            return fake_get(url, *args, **kwargs)
 
-        with mock.patch.object(price_summary, "COINGECKO_API_KEY", "test-key"):
+        self._summary_with(get)
+        with mock.patch.object(price_summary, "CACHE_TTL", -1), \
+                mock.patch.object(price_summary, "_last_refresh_attempt", 0.0):
             s = self._summary_with(get)
-        self.assertEqual(calls, [True])
-        self.assertEqual(s["MOCA/USDT"]["price"], "0.1000")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(s["MOCA/KRW"]["price"], "300.00")
+
+    def test_usdt_price_keeps_small_values_readable(self):
+        def get(url, *args, **kwargs):
+            if "coingecko" in url:
+                return FakeResponse({"ethereum": {"usd": 1445.47}, "mocaverse": {"usd": 0.00463205, "krw": 6.14},
+                                     "bitcoin": {"usd": 46840}})
+            return fake_get(url, *args, **kwargs)
+
+        s = self._summary_with(get)
+        self.assertEqual(s["MOCA/USDT"]["price"], "0.004632")
+
+    def test_index_shows_data_sources(self):
+        r = self.client.get("/")
+        page = r.get_data(as_text=True)
+        self.assertIn("Powered by CoinGecko", page)
+        self.assertIn('href="https://www.coingecko.com"', page)
+        self.assertNotIn("Gate.io", page)
+
+    def test_coingecko_gets_only_its_share_of_budget(self):
+        timeouts = []
+
+        def get(url, *args, timeout=None, **kwargs):
+            if "coingecko" in url:
+                timeouts.append(timeout)
+            return fake_get(url, *args, **kwargs)
+
+        with mock.patch.object(price_summary, "COINGECKO_BUDGET", 2):
+            self._summary_with(get)
+        self.assertTrue(timeouts and all(t <= 2 for t in timeouts))
 
     def test_opensea_failure_only_blanks_nft_rows(self):
         def get(url, *args, **kwargs):

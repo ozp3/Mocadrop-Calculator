@@ -196,8 +196,19 @@ def _empty_summary():
     }
 
 
-# Fallback prices from public, keyless exchange tickers. They are used only for
-# the inputs CoinGecko did not return. Each input tries its sources in order.
+# Fallbacks, used only for inputs CoinGecko did not return. Sources were kept
+# only where their published terms allow showing the data on this site:
+# - Gate.io public spot tickers for MOCA, ETH and BTC in USDT.
+# - MOCA/KRW is derived as MOCA/USD x USD/KRW from ExchangeRate-API's open
+#   endpoint (attribution required, raw rates must not be redistributed;
+#   its docs ask for at most one request per hour, hence the cache below).
+# Upbit, Bithumb, Bybit and KuCoin were left out because of their terms.
+COINGECKO_BUDGET = 6  # seconds of REFRESH_BUDGET CoinGecko may use
+FX_URL = "https://open.er-api.com/v6/latest/USD"
+FX_TTL = 3600  # seconds
+_fx_cache = None  # (usd_krw, time.monotonic() when fetched)
+
+
 def _positive(value):
     try:
         v = float(value)
@@ -206,66 +217,29 @@ def _positive(value):
     return v if v > 0 else None
 
 
-def _gate_last(pair):
-    def fetch(deadline):
-        data = safe_get("https://api.gateio.ws/api/v4/spot/tickers", params={"currency_pair": pair},
-                        headers=dict(HTTP_HEADERS), deadline=deadline)
-        if isinstance(data, list) and data and isinstance(data[0], dict):
-            return _positive(data[0].get("last"))
-        return None
-    return ("gate", fetch)
+def _gate_last(pair, deadline):
+    data = safe_get("https://api.gateio.ws/api/v4/spot/tickers", params={"currency_pair": pair},
+                    headers=dict(HTTP_HEADERS), deadline=deadline)
+    if isinstance(data, list) and data and isinstance(data[0], dict):
+        return _positive(data[0].get("last"))
+    return None
 
 
-def _bybit_last(symbol):
-    def fetch(deadline):
-        data = safe_get("https://api.bybit.com/v5/market/tickers", params={"category": "spot", "symbol": symbol},
-                        headers=dict(HTTP_HEADERS), deadline=deadline)
-        try:
-            return _positive(data["result"]["list"][0]["lastPrice"])
-        except (TypeError, KeyError, IndexError):
-            return None
-    return ("bybit", fetch)
+def get_usd_krw(deadline=None):
+    global _fx_cache
+    if _fx_cache and time.monotonic() - _fx_cache[1] < FX_TTL:
+        return _fx_cache[0]
+    data = safe_get(FX_URL, headers=dict(HTTP_HEADERS), deadline=deadline)
+    rate = None
+    if isinstance(data, dict) and data.get("result") == "success" and isinstance(data.get("rates"), dict):
+        rate = _positive(data["rates"].get("KRW"))
+    if rate:
+        _fx_cache = (rate, time.monotonic())
+    return rate
 
 
-def _upbit_krw(market):
-    def fetch(deadline):
-        data = safe_get("https://api.upbit.com/v1/ticker", params={"markets": market},
-                        headers=dict(HTTP_HEADERS), deadline=deadline)
-        if isinstance(data, list) and data and isinstance(data[0], dict):
-            return _positive(data[0].get("trade_price"))
-        return None
-    return ("upbit", fetch)
-
-
-def _bithumb_krw(pair):
-    def fetch(deadline):
-        data = safe_get(f"https://api.bithumb.com/public/ticker/{pair}", headers=dict(HTTP_HEADERS),
-                        deadline=deadline)
-        if isinstance(data, dict) and data.get("status") == "0000" and isinstance(data.get("data"), dict):
-            return _positive(data["data"].get("closing_price"))
-        return None
-    return ("bithumb", fetch)
-
-
-FALLBACK_SOURCES = {
-    "moca_usd": (_gate_last("MOCA_USDT"), _bybit_last("MOCAUSDT")),
-    "eth_usd": (_gate_last("ETH_USDT"), _bybit_last("ETHUSDT")),
-    "btc_usd": (_gate_last("BTC_USDT"), _bybit_last("BTCUSDT")),
-    "moca_krw": (_upbit_krw("KRW-MOCA"), _bithumb_krw("MOCA_KRW")),
-}
-
-
-def _first_fallback(name, deadline):
-    """(value, source) from the first exchange that answers for this input."""
-    for source, fetch in FALLBACK_SOURCES[name]:
-        try:
-            value = fetch(deadline)
-        except Exception as e:
-            print(f"[ERROR] Fallback {source} for {name} failed: {type(e).__name__}")
-            value = None
-        if value:
-            return value, source
-    return None, None
+GATE_PAIRS = {"moca_usd": "MOCA_USDT", "eth_usd": "ETH_USDT", "btc_usd": "BTC_USDT"}
+INPUTS = ("moca_usd", "eth_usd", "btc_usd", "moca_krw")
 
 
 def _coingecko_inputs(prices):
@@ -284,23 +258,56 @@ def _coingecko_inputs(prices):
 
 
 def _gather_inputs(deadline):
-    """CoinGecko, OpenSea and the exchange fallbacks run at the same time, so a
-    slow provider cannot use up the budget the others need. CoinGecko wins
-    for every input it returns; the exchanges fill only what it is missing."""
-    with ThreadPoolExecutor(max_workers=2 + len(FALLBACK_SOURCES)) as pool:
-        cg_future = pool.submit(get_prices, deadline)
+    """CoinGecko first (within COINGECKO_BUDGET), OpenSea alongside it. Only
+    the inputs CoinGecko did not return are then asked of the fallbacks, in
+    the time left. Returns (inputs, sources, nft_floor)."""
+    cg_deadline = min(deadline, time.monotonic() + COINGECKO_BUDGET)
+    with ThreadPoolExecutor(max_workers=1 + len(GATE_PAIRS)) as pool:
         nft_future = pool.submit(get_moca_nft_floor_price_eth, deadline)
-        fb_futures = {name: pool.submit(_first_fallback, name, deadline) for name in FALLBACK_SOURCES}
-        inputs = _coingecko_inputs(cg_future.result())
-        sources = {name: "coingecko" for name, value in inputs.items() if value}
-        for name, future in fb_futures.items():
-            value, source = future.result()
-            if not inputs.get(name) and value:
-                inputs[name], sources[name] = value, source
+        inputs = _coingecko_inputs(get_prices(cg_deadline))
+        sources = {name: ("coingecko",) for name, value in inputs.items() if value}
+
+        missing = [name for name in GATE_PAIRS if not inputs[name]]
+        need_fx = not inputs["moca_krw"]
+        gate = {name: pool.submit(_gate_last, GATE_PAIRS[name], deadline) for name in missing}
+        fx_future = pool.submit(get_usd_krw, deadline) if need_fx else None
+        for name, future in gate.items():
+            value = future.result()
+            if value:
+                inputs[name], sources[name] = value, ("gate",)
+        if fx_future is not None:
+            usd_krw = fx_future.result()
+            if usd_krw and inputs["moca_usd"]:
+                inputs["moca_krw"] = inputs["moca_usd"] * usd_krw
+                sources["moca_krw"] = sources["moca_usd"] + ("exchangerate-api",)
         nft_floor = nft_future.result()
-    print("[INFO] Price sources: " + ", ".join(f"{name}={sources.get(name, 'none')}" for name in FALLBACK_SOURCES)
+    print("[INFO] Price sources: " + ", ".join(f"{n}={'+'.join(sources.get(n, ('none',)))}" for n in INPUTS)
           + f", nft_floor={'opensea' if nft_floor else 'none'}")
-    return inputs, nft_floor
+    return inputs, sources, nft_floor
+
+
+def _fmt_usd(value):
+    # MOCA trades well below one dollar: keep four significant digits.
+    return f"{value:.2f}" if value >= 1000 else f"{value:#.4g}"
+
+
+SOURCE_LINKS = {
+    # CoinGecko's API terms require the words "Powered by CoinGecko".
+    "coingecko": ("Powered by CoinGecko", "https://www.coingecko.com"),
+    "opensea": ("OpenSea", "https://opensea.io"),
+    "gate": ("Gate.io", "https://www.gate.com"),
+    # ExchangeRate-API's open endpoint requires this attribution link.
+    "exchangerate-api": ("Rates By Exchange Rate API", "https://www.exchangerate-api.com"),
+}
+
+
+def sources_used(summary):
+    """[(label, url)] of the providers behind the rows currently shown."""
+    used = set()
+    for row in (summary or {}).values():
+        if _row_live(row) and isinstance(row.get("sources"), list):
+            used.update(row["sources"])
+    return [SOURCE_LINKS[key] for key in SOURCE_LINKS if key in used]
 
 
 def _refresh_price_summary(cached, cached_timestamp):
@@ -309,24 +316,28 @@ def _refresh_price_summary(cached, cached_timestamp):
     summary = _empty_summary()
     try:
         deadline = time.monotonic() + REFRESH_BUDGET
-        inputs, nft_floor = _gather_inputs(deadline)
+        inputs, sources, nft_floor = _gather_inputs(deadline)
         eth_usd = inputs["eth_usd"]
         btc_usd = inputs["btc_usd"]
         moca_usd = inputs["moca_usd"]
         moca_krw = inputs["moca_krw"]
 
+        def src(*names):
+            return sorted({s for n in names for s in sources.get(n, ())})
+
         if moca_usd:
-            summary["MOCA/USDT"]["price"] = f"{moca_usd:.4f}"
+            summary["MOCA/USDT"].update(price=_fmt_usd(moca_usd), sources=src("moca_usd"))
             if eth_usd:
-                summary["MOCA/ETH"]["price"] = f"{moca_usd / eth_usd:.8f}"
+                summary["MOCA/ETH"].update(price=f"{moca_usd / eth_usd:.8f}", sources=src("moca_usd", "eth_usd"))
             if btc_usd:
-                summary["MOCA/BTC"]["price"] = f"{moca_usd / btc_usd:.10f}"
+                summary["MOCA/BTC"].update(price=f"{moca_usd / btc_usd:.10f}", sources=src("moca_usd", "btc_usd"))
         if moca_krw:
-            summary["MOCA/KRW"]["price"] = f"{moca_krw:.2f}"
+            summary["MOCA/KRW"].update(price=f"{moca_krw:.2f}", sources=src("moca_krw"))
         if nft_floor:
-            summary["MOCAVERSE NFT FLOOR"]["price"] = f"{nft_floor:.4f} ETH"
+            summary["MOCAVERSE NFT FLOOR"].update(price=f"{nft_floor:.4f} ETH", sources=["opensea"])
             if eth_usd and moca_usd:
-                summary["MOCA NFT/MOCA"]["price"] = f"{nft_floor * eth_usd / moca_usd:.2f}"
+                summary["MOCA NFT/MOCA"].update(price=f"{nft_floor * eth_usd / moca_usd:.2f}",
+                                                sources=["opensea"] + src("moca_usd", "eth_usd"))
     except Exception as e:
         print(f"[ERROR] get_price_summary failed: {type(e).__name__}: {e}")
 

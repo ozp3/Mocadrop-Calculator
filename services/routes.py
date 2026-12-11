@@ -16,6 +16,7 @@ from services.ens_utils import resolve_ens_or_evm_address
 from services.price_summary import (
     get_price_summary,
     get_last_updated_string,   # ✅ last_updated import edildi
+    sources_used,
 )
 
 
@@ -31,11 +32,14 @@ def setup_routes(app):
         try:
             price_summary, _ = get_price_summary()
             last_updated = get_last_updated_string()
+            data_sources = sources_used(price_summary)
         except Exception as e:
             print(f"[ERROR] price_summary failed: {e}")
             price_summary = {}
             last_updated = None
-        return render_template("index.html", price_summary=price_summary, last_updated=last_updated)
+            data_sources = []
+        return render_template("index.html", price_summary=price_summary, last_updated=last_updated,
+                               data_sources=data_sources)
 
     @app.route("/calculator", methods=["GET", "POST"])
     def calculator():

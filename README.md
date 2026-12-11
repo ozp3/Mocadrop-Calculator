@@ -14,8 +14,8 @@ live MOCA market summary and Moca staking profile lookup (EVM or ENS address).
 | Quality | ESLint (typescript-eslint strict) · Prettier · `tsc --noEmit` · GitHub Actions CI |
 
 All calculations and upstream API calls (Mocaverse staking API, CoinGecko,
-OpenSea, Ethereum RPC for ENS, and the keyless public price tickers of Gate.io,
-Bybit, Upbit and Bithumb used when CoinGecko is unavailable) run on the server; API keys never reach the browser.
+OpenSea, Ethereum RPC for ENS, and, only for prices CoinGecko does not return,
+Gate.io public tickers and ExchangeRate-API's open USD/KRW rate) run on the server; API keys never reach the browser.
 
 ## Run locally
 
