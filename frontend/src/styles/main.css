@@ -602,6 +602,15 @@ button.lg:active {
   font-weight: 700;
   font-size: 14px;
 }
+.data-sources {
+  margin-top: 6px;
+  text-align: center;
+  color: var(--ink-mute);
+  font-size: 12px;
+}
+.data-sources a {
+  color: var(--ink-soft);
+}
 
 /* Project card */
 .project-head {
