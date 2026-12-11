@@ -1,6 +1,15 @@
 import os
+import time
 
+import requests
 from web3 import Web3
+from web3.exceptions import Web3Exception
+
+try:  # Raised by ENS for names that can never resolve (bad syntax etc.)
+    from ens.exceptions import ENSValidationError, InvalidName
+    INVALID_NAME_ERRORS = (InvalidName, ENSValidationError)
+except ImportError:  # pragma: no cover
+    INVALID_NAME_ERRORS = ()
 
 # Public RPC providers that need no API key (checked Dec 2026).
 # Override with a comma-separated ETH_RPC_URLS env var, e.g. a private RPC.
@@ -12,32 +21,45 @@ DEFAULT_RPC_LIST = [
 ]
 RPC_LIST = [u.strip() for u in os.getenv("ETH_RPC_URLS", "").split(",") if u.strip()] or DEFAULT_RPC_LIST
 
+# Keep ENS lookups well inside gunicorn's default 30 s worker timeout.
+RPC_TIMEOUT = 5  # seconds per request
+TOTAL_BUDGET = 15  # seconds for all providers together
+
+# Failures that say "this provider is unusable", so the next one is tried.
+PROVIDER_ERRORS = (requests.exceptions.RequestException, Web3Exception, ValueError, OSError)
+
 
 def resolve_ens_name(ens_name):
     """
-    Try to resolve ENS name using multiple public RPC providers.
+    Resolve an ENS name, failing over to the next RPC provider only when a
+    provider is unreachable or errors. A definitive "no address" answer stops
+    the search, as every provider would give the same answer.
 
     :param ens_name: str, ENS name (e.g., vitalik.eth)
     :return: dict with success status and address or error message
     """
+    deadline = time.monotonic() + TOTAL_BUDGET
     for rpc_url in RPC_LIST:
+        remaining = deadline - time.monotonic()
+        if remaining <= 1:
+            print("[ENS] Time budget exhausted")
+            break
         try:
             print(f"[ENS] Trying provider: {rpc_url}")
-            w3 = Web3(Web3.HTTPProvider(rpc_url, request_kwargs={"timeout": 8}))
-
-            if not w3.is_connected():
-                print(f"[ENS] Failed to connect: {rpc_url}")
-                continue
-
+            w3 = Web3(Web3.HTTPProvider(rpc_url, request_kwargs={"timeout": min(RPC_TIMEOUT, remaining)}))
             resolved = w3.ens.address(ens_name)
-            if resolved:
-                print(f"[ENS] Success with provider: {rpc_url}")
-                return {"success": True, "address": resolved, "provider": rpc_url}
-            print(f"[ENS] Name not found on: {rpc_url}")
-
-        except Exception as e:
+        except INVALID_NAME_ERRORS as e:
+            print(f"[ENS] Invalid name {ens_name!r}: {e}")
+            return {"success": False, "error": "Invalid ENS name."}
+        except PROVIDER_ERRORS as e:
             print(f"[ENS] Error using {rpc_url}: {e}")
             continue
+
+        if resolved:
+            print(f"[ENS] Success with provider: {rpc_url}")
+            return {"success": True, "address": resolved, "provider": rpc_url}
+        print(f"[ENS] {ens_name} has no address record")
+        return {"success": False, "error": "ENS name not found."}
 
     return {"success": False, "error": "No provider could resolve ENS."}
 

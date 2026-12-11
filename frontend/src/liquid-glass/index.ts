@@ -146,15 +146,19 @@ export class LiquidGlass {
     document.body.append(svg);
     document.documentElement.classList.toggle("lg-refraction", this.refraction);
 
-    const ro = new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        const item = this.items.find((it) => it.el === entry.target);
-        if (item) this.resize(item);
-      }
-    });
+    const ro =
+      "ResizeObserver" in window
+        ? new ResizeObserver((entries) => {
+            for (const entry of entries) {
+              const item = this.items.find((it) => it.el === entry.target);
+              if (item) this.resize(item);
+            }
+          })
+        : null;
+    if (!ro) window.addEventListener("resize", () => this.items.forEach((it) => this.resize(it)));
     document.querySelectorAll<HTMLElement>("[data-lg]").forEach((el) => {
       const item = this.mount(el);
-      ro.observe(el);
+      ro?.observe(el);
       this.resize(item);
     });
 

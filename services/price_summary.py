@@ -1,6 +1,8 @@
 import os
 import json
 import time
+import threading
+
 import requests
 from datetime import datetime, timezone
 
@@ -12,11 +14,15 @@ CACHE_TTL = 300  # seconds (5 minutes)
 
 def save_cache(data):
     try:
-        with open(CACHE_FILE, "w") as f:
+        # Write to a temp file and rename, so other workers never read a
+        # half-written cache.
+        tmp = f"{CACHE_FILE}.{os.getpid()}.tmp"
+        with open(tmp, "w") as f:
             json.dump({
                 "timestamp": int(time.time()),
                 "data": data
             }, f)
+        os.replace(tmp, CACHE_FILE)
     except Exception as e:
         print(f"[ERROR] Failed to save cache: {e}")
 
@@ -38,10 +44,6 @@ def load_cache():
             content = json.load(f)
             timestamp = content.get("timestamp", 0)
             if "data" in content:
-                if int(time.time()) - timestamp < CACHE_TTL:
-                    print("[INFO] Using fresh cache.")
-                else:
-                    print("[INFO] Using expired cache.")
                 return content["data"], timestamp
     except Exception as e:
         print(f"[ERROR] Failed to load cache: {e}")
@@ -111,8 +113,41 @@ def calculate_moca_parity(eth_usd=None, moca_usd=None):
         print(f"[ERROR] calculate_moca_parity failed: {e}")
     return None, None
 
+_refresh_lock = threading.Lock()
+_last_refresh_attempt = 0.0  # per worker; limits retries while APIs are down
+RETRY_AFTER = 60  # seconds
+
+
+def _has_live_prices(summary):
+    """True if the cached summary holds at least one real price."""
+    return any(
+        isinstance(v, dict) and v.get("price") not in (None, "", "Unavailable")
+        for v in (summary or {}).values()
+    )
+
+
 def get_price_summary():
+    """Market summary, served from the cache file while it is younger than
+    CACHE_TTL. The file is shared by all gunicorn workers; the lock keeps one
+    worker thread from refreshing it several times at once."""
     cached, cached_timestamp = load_cache()
+    if cached and cached_timestamp and _has_live_prices(cached) and time.time() - cached_timestamp < CACHE_TTL:
+        return cached, cached_timestamp
+
+    with _refresh_lock:
+        # Another thread may have refreshed the cache while we waited.
+        cached, cached_timestamp = load_cache()
+        if cached and cached_timestamp and _has_live_prices(cached) and time.time() - cached_timestamp < CACHE_TTL:
+            return cached, cached_timestamp
+        global _last_refresh_attempt
+        if cached and time.time() - _last_refresh_attempt < RETRY_AFTER:
+            # A refresh just failed or is stale-but-recent: serve what we have.
+            return cached, cached_timestamp or int(time.time())
+        _last_refresh_attempt = time.time()
+        return _refresh_price_summary(cached, cached_timestamp)
+
+
+def _refresh_price_summary(cached, cached_timestamp):
     summary = {
         "MOCA/USDT": {"price": "Unavailable"},
         "MOCA/ETH": {"price": "Unavailable"},

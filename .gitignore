@@ -20,3 +20,4 @@ services/price_cache.json
 .vscode/
 .idea/
 .claude/
+services/price_cache.json.*.tmp

@@ -1,0 +1,148 @@
+"""Route tests with every external API mocked (no network)."""
+
+import os
+import re
+import tempfile
+import unittest
+from unittest import mock
+
+import requests
+
+import services.price_summary as price_summary
+from app import app
+
+API = "https://api.staking.mocaverse.xyz/api"
+
+PROJECTS = {
+    "data": [
+        {"id": "p-flex", "name": "Flexy", "urlSlug": "flexy", "tokenTicker": "FLX", "tokensOffered": "1000000",
+         "registrationEndDate": "2025-01-01T00:00:00.000Z", "mode": "flexible"},
+        {"id": "p-fixed", "name": "Fixie", "urlSlug": "fixie", "tokenTicker": "FIX", "tokensOffered": "500000",
+         "registrationEndDate": "2025-01-01T00:00:00.000Z", "mode": "fixed"},
+    ]
+}
+POOLS = {
+    "flexy": {"stakingPowerBurnt": "4000000", "registrationEndDate": "2025-01-01T00:00:00.000Z", "mode": "flexible"},
+    "fixie": {
+        "stakingPowerBurnt": "2500000",
+        "registrationEndDate": "2025-01-01T00:00:00.000Z",
+        "mode": "fixed",
+        "tierConfig": [
+            {"tier": 1, "minPower": "1000", "lots": 10, "tokenAllocation": "1234.5678"},
+            {"tier": 2, "minPower": "500", "lots": 0, "tokenAllocation": "99.9"},
+        ],
+    },
+}
+WALLET = {"totalGenerated": "1000", "baseRatePerDay": "8.64", "boostRatePerDay": "1", "totalBoostPercent": 5,
+          "earlyBonus": "0", "balance": "1234.5", "tier": 2}
+ELIGIBILITY = {"tier": 1, "snapshotedAt": "2025-01-01T00:00:00.000Z", "tierParticipationCount": 7}
+ADDR = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"
+
+
+class FakeResponse:
+    def __init__(self, payload, status=200):
+        self._payload, self.status_code = payload, status
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise requests.exceptions.HTTPError(str(self.status_code))
+
+    def json(self):
+        if isinstance(self._payload, Exception):
+            raise self._payload
+        return self._payload
+
+
+def fake_get(url, *args, **kwargs):
+    if url == f"{API}/mocadrop/projects/":
+        return FakeResponse(PROJECTS)
+    for slug, pool in POOLS.items():
+        if url == f"{API}/mocadrop/projects/{slug}":
+            return FakeResponse(pool)
+    if url.startswith(f"{API}/power"):
+        return FakeResponse(WALLET)
+    if url.endswith("/eligibility"):
+        return FakeResponse(ELIGIBILITY)
+    if "coingecko" in url:
+        return FakeResponse({"ethereum": {"usd": 3000}, "mocaverse": {"usd": 0.1}, "bitcoin": {"usd": 90000},
+                             "usd": {"krw": 1400}})
+    if "opensea" in url:
+        return FakeResponse({"total": {"floor_price": 1.5}})
+    raise AssertionError(f"unexpected URL {url}")
+
+
+def text(resp):
+    html = re.sub(r"(?s)<(script|style|svg)\b.*?</\1>", " ", resp.get_data(as_text=True))
+    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html))
+
+
+class RouteTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for patcher in (
+            mock.patch("requests.get", side_effect=fake_get),
+            mock.patch.object(price_summary, "CACHE_FILE", os.path.join(tmp.name, "cache.json")),
+            mock.patch.object(price_summary, "_last_refresh_attempt", 0.0),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.client = app.test_client()
+
+    def test_index_market_summary(self):
+        r = self.client.get("/")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("0.1000", text(r))  # MOCA/USDT
+        self.assertIn("1.5000 ETH", text(r))  # NFT floor
+
+    def test_index_post_redirects_old_forms(self):
+        r = self.client.post("/", data={"project": "Fixie"})
+        self.assertEqual(r.status_code, 303)
+        self.assertIn("/calculator?project=Fixie", r.headers["Location"])
+
+    def test_flexible_result_math(self):
+        r = self.client.post("/result", data={"project": "Flexy", "sp_burned": "1000", "custom_price": "0.5"})
+        self.assertEqual(r.status_code, 200)
+        t = text(r)
+        self.assertIn("$125.00", t)  # (1e6 / 4e6) * 1000 * 0.5
+        self.assertIn("250.00", t)  # tokens received
+
+    def test_fixed_tier_rewards(self):
+        r = self.client.post("/calculator?project=Fixie", data={"custom_price": "2", "calculate_fixed": ""})
+        self.assertEqual(r.status_code, 200)
+        t = text(r)
+        self.assertIn("2469.14", t)  # round(1234.5678 * 2, 2)
+        self.assertIn("199.80", t)
+
+    def test_eligibility_allocation(self):
+        r = self.client.post("/calculator", data={"project": "Fixie", "evm_address": ADDR, "fetch_eligibility": ""})
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("1763.668", text(r))  # 1234.5678 / (7 / 10)
+
+    def test_utilities_profile(self):
+        r = self.client.post("/utilities", data={"evm_address": ADDR, "fetch_wallet_data": ""})
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("100.00", text(r))  # 8.64 / 0.0864 MOCA staked
+
+    def test_malformed_api_data_does_not_500(self):
+        def broken(url, *args, **kwargs):
+            if url == f"{API}/mocadrop/projects/":
+                return FakeResponse({"data": [{"name": "NoSlug"}, PROJECTS["data"][0]]})
+            if url == f"{API}/mocadrop/projects/flexy":
+                return FakeResponse({"stakingPowerBurnt": None})
+            return FakeResponse(ValueError("not json"))
+
+        with mock.patch("requests.get", side_effect=broken):
+            for path in ("/", "/calculator", "/utilities"):
+                self.assertEqual(self.client.get(path).status_code, 200, path)
+            r = self.client.post("/result", data={"project": "Flexy", "sp_burned": "1", "custom_price": "1"})
+            self.assertEqual(r.status_code, 302)
+
+    def test_price_cache_served_within_ttl(self):
+        self.client.get("/")
+        with mock.patch("requests.get", side_effect=AssertionError("cache should be used")):
+            self.assertEqual(self.client.get("/").status_code, 200)
+
+
+if __name__ == "__main__":
+    unittest.main()
