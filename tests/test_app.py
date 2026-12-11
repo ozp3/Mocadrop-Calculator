@@ -64,8 +64,8 @@ def fake_get(url, *args, **kwargs):
     if url.endswith("/eligibility"):
         return FakeResponse(ELIGIBILITY)
     if "coingecko" in url:
-        return FakeResponse({"ethereum": {"usd": 3000}, "mocaverse": {"usd": 0.1}, "bitcoin": {"usd": 90000},
-                             "usd": {"krw": 1400}})
+        return FakeResponse({"ethereum": {"usd": 3000}, "mocaverse": {"usd": 0.1, "krw": 140}, "bitcoin": {"usd": 90000},
+                             "usd": {"krw": 1.5}})
     if "opensea" in url:
         return FakeResponse({"total": {"floor_price": 1.5}})
     raise AssertionError(f"unexpected URL {url}")
@@ -168,6 +168,112 @@ class RouteTests(unittest.TestCase):
         r = self._fixed_with_tiers(tiers)
         self.assertEqual(r.status_code, 200)
         self.assertIn("199.80", text(r))
+
+    def _summary_with(self, get):
+        with mock.patch("requests.get", side_effect=get):
+            return price_summary.get_price_summary()[0]
+
+    def test_krw_uses_moca_krw_quote(self):
+        s = self._summary_with(fake_get)
+        self.assertEqual(s["MOCA/KRW"]["price"], "140.00")  # not 0.1 * usd-token krw
+        self.assertEqual(s["MOCA NFT/MOCA"]["price"], "45000.00")  # 1.5 * 3000 / 0.1
+
+    def test_public_coingecko_refused_without_key_keeps_opensea_rows(self):
+        def get(url, *args, **kwargs):
+            if "coingecko" in url:
+                return FakeResponse({}, status=429)
+            return fake_get(url, *args, **kwargs)
+
+        with mock.patch.object(price_summary, "COINGECKO_API_KEY", ""):
+            s = self._summary_with(get)
+        self.assertEqual(s["MOCA/USDT"]["price"], "Unavailable")
+        self.assertEqual(s["MOCAVERSE NFT FLOOR"]["price"], "1.5000 ETH")
+
+    def test_key_is_used_first_when_set(self):
+        calls = []
+
+        def get(url, *args, headers=None, **kwargs):
+            if "coingecko" in url:
+                calls.append(bool(headers and headers.get("x-cg-demo-api-key")))
+                if not calls[-1]:
+                    return FakeResponse({}, status=429)
+            return fake_get(url, *args, headers=headers, **kwargs)
+
+        with mock.patch.object(price_summary, "COINGECKO_API_KEY", "test-key"):
+            s = self._summary_with(get)
+        self.assertEqual(calls, [True])
+        self.assertEqual(s["MOCA/USDT"]["price"], "0.1000")
+
+    def test_opensea_failure_only_blanks_nft_rows(self):
+        def get(url, *args, **kwargs):
+            if "opensea" in url:
+                return FakeResponse({}, status=401)
+            return fake_get(url, *args, **kwargs)
+
+        s = self._summary_with(get)
+        self.assertEqual(s["MOCA/USDT"]["price"], "0.1000")
+        self.assertEqual(s["MOCAVERSE NFT FLOOR"]["price"], "Unavailable")
+        self.assertEqual(s["MOCA NFT/MOCA"]["price"], "Unavailable")
+
+    def test_keyed_failure_falls_back_to_keyless(self):
+        calls = []
+
+        def get(url, *args, headers=None, **kwargs):
+            if "coingecko" in url:
+                keyed = bool(headers and headers.get("x-cg-demo-api-key"))
+                calls.append(keyed)
+                if keyed:
+                    return FakeResponse({}, status=401)
+            return fake_get(url, *args, headers=headers, **kwargs)
+
+        with mock.patch.object(price_summary, "COINGECKO_API_KEY", " test-key \n"):
+            s = self._summary_with(get)
+        self.assertEqual(calls, [True, False])
+        self.assertEqual(s["MOCA/USDT"]["price"], "0.1000")
+
+    def test_key_is_stripped_in_header(self):
+        seen = []
+
+        def get(url, *args, headers=None, **kwargs):
+            if "coingecko" in url:
+                seen.append((headers or {}).get("x-cg-demo-api-key"))
+            return fake_get(url, *args, headers=headers, **kwargs)
+
+        with mock.patch.object(price_summary, "COINGECKO_API_KEY", " test-key \n"):
+            self._summary_with(get)
+        self.assertEqual(seen, ["test-key"])
+
+    def test_partial_failure_keeps_cached_rows(self):
+        self._summary_with(fake_get)  # warm the cache with all six rows
+
+        def get(url, *args, **kwargs):
+            if "opensea" in url:
+                return FakeResponse({}, status=503)
+            return fake_get(url, *args, **kwargs)
+
+        with mock.patch.object(price_summary, "CACHE_TTL", -1), \
+                mock.patch.object(price_summary, "_last_refresh_attempt", 0.0):
+            s = self._summary_with(get)
+        self.assertEqual(s["MOCAVERSE NFT FLOOR"]["price"], "1.5000 ETH")
+        self.assertEqual(s["MOCA NFT/MOCA"]["price"], "45000.00")
+        on_disk, _ = price_summary.load_cache()
+        self.assertEqual(on_disk["MOCAVERSE NFT FLOOR"]["price"], "1.5000 ETH")
+
+    def test_refresh_respects_time_budget(self):
+        timeouts = []
+
+        def get(url, *args, timeout=None, **kwargs):
+            timeouts.append(timeout)
+            return fake_get(url, *args, **kwargs)
+
+        self._summary_with(get)
+        self.assertTrue(timeouts and all(t <= price_summary.REQUEST_TIMEOUT for t in timeouts))
+        with mock.patch.object(price_summary, "REFRESH_BUDGET", 0), \
+                mock.patch.object(price_summary, "CACHE_TTL", -1), \
+                mock.patch.object(price_summary, "_last_refresh_attempt", 0.0):
+            timeouts.clear()
+            self._summary_with(get)
+        self.assertEqual(timeouts, [])  # budget spent: no provider call
 
     def test_missing_cache_file_is_not_created_by_reads(self):
         self.assertEqual(price_summary.load_cache(), (None, None))
