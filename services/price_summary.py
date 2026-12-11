@@ -48,69 +48,74 @@ def load_cache():
         print(f"[ERROR] Failed to load cache: {e}")
     return None, None
 
-def safe_get(url, params=None, headers=None, timeout=5):
+HTTP_HEADERS = {
+    "accept": "application/json",
+    # Some providers reject the default python-requests agent from cloud IPs.
+    "user-agent": "mocaversetools/1.0 (+https://mocaversetools.fun)",
+}
+
+
+def safe_get(url, params=None, headers=None, timeout=8):
     try:
         res = requests.get(url, params=params, headers=headers, timeout=timeout)
         res.raise_for_status()
         return res.json()
+    except requests.HTTPError as e:
+        status = e.response.status_code if e.response is not None else e
+        print(f"[ERROR] Request failed for {url}: HTTP {status}")
     except Exception as e:
-        print(f"[ERROR] Request failed for {url}: {e}")
-        return None
+        print(f"[ERROR] Request failed for {url}: {type(e).__name__}")
+    return None
+
+
+COINGECKO_URL = "https://api.coingecko.com/api/v3/simple/price"
+# MOCA is quoted in KRW directly; the "usd" coin id is an unrelated token, not
+# the US dollar, so it must not be used as a USD/KRW rate.
+COINGECKO_PARAMS = {"ids": "ethereum,mocaverse,bitcoin", "vs_currencies": "usd,krw"}
+
+
+def _coingecko_complete(data):
+    return (isinstance(data, dict)
+            and all(isinstance(data.get(c), dict) for c in ("ethereum", "mocaverse", "bitcoin"))
+            and data["mocaverse"].get("usd"))
+
 
 def get_prices_public():
     # Public API request without the API key
-    headers = {
-        "accept": "application/json"  # Public request
-    }
-    data = safe_get("https://api.coingecko.com/api/v3/simple/price",
-                     params={
-                         "ids": "ethereum,mocaverse,bitcoin,usd",
-                         "vs_currencies": "usd,krw"
-                     }, headers=headers)
-    return data
+    return safe_get(COINGECKO_URL, params=COINGECKO_PARAMS, headers=dict(HTTP_HEADERS))
+
 
 def get_prices_with_key():
     if not COINGECKO_API_KEY:
         print("[WARN] COINGECKO_API_KEY is not set; skipping keyed CoinGecko request.")
         return None
-    # API key-based request for CoinGecko
-    headers = {
-        "accept": "application/json",
-        "x-cg-demo-api-key": COINGECKO_API_KEY  # Using the API key for authenticated requests
-    }
-    data = safe_get("https://api.coingecko.com/api/v3/simple/price",
-                     params={
-                         "ids": "ethereum,mocaverse,bitcoin,usd",
-                         "vs_currencies": "usd,krw"
-                     }, headers=headers)
-    return data
+    headers = dict(HTTP_HEADERS)
+    headers["x-cg-demo-api-key"] = COINGECKO_API_KEY.strip()
+    return safe_get(COINGECKO_URL, params=COINGECKO_PARAMS, headers=headers)
+
+
+def get_prices():
+    """CoinGecko prices. The keyless endpoint is rate limited per IP and shared
+    host IPs (Render) hit that limit, so the key is tried first when set."""
+    order = (get_prices_with_key, get_prices_public) if COINGECKO_API_KEY else (get_prices_public,)
+    for fetch in order:
+        data = fetch()
+        if _coingecko_complete(data):
+            return data
+    return None
+
 
 def get_moca_nft_floor_price_eth():
-    headers = {"accept": "application/json"}
+    headers = dict(HTTP_HEADERS)
     if OPENSEA_API_KEY:
-        headers["x-api-key"] = OPENSEA_API_KEY
+        headers["x-api-key"] = OPENSEA_API_KEY.strip()
     data = safe_get("https://api.opensea.io/api/v2/collections/mocaverse/stats",
                     headers=headers)
-    if data and "total" in data and "floor_price" in data["total"]:
+    if isinstance(data, dict) and isinstance(data.get("total"), dict) and data["total"].get("floor_price"):
         return data["total"]["floor_price"]
     print("[WARN] NFT floor_price not found in response.")
     return None
 
-def calculate_moca_parity(eth_usd=None, moca_usd=None):
-    try:
-        # Avoid multiple calls by fetching prices once
-        if eth_usd is None or moca_usd is None:
-            price_data = get_prices_public()
-            eth_usd = price_data.get("ethereum", {}).get("usd", None) if eth_usd is None else eth_usd
-            moca_usd = price_data.get("mocaverse", {}).get("usd", None) if moca_usd is None else moca_usd
-        nft_floor_eth = get_moca_nft_floor_price_eth()
-        if eth_usd and moca_usd and nft_floor_eth:
-            nft_floor_usd = nft_floor_eth * eth_usd
-            parity = nft_floor_usd / moca_usd
-            return round(parity, 2), nft_floor_eth
-    except Exception as e:
-        print(f"[ERROR] calculate_moca_parity failed: {e}")
-    return None, None
 
 _refresh_lock = threading.Lock()
 _last_refresh_attempt = 0.0  # per worker; limits retries while APIs are down
@@ -158,46 +163,40 @@ def _empty_summary():
 
 
 def _refresh_price_summary(cached, cached_timestamp):
+    """Each row is filled on its own: one failing provider or missing field
+    leaves only the rows that depend on it Unavailable."""
     summary = _empty_summary()
-
     try:
-        print("[INFO] Trying API 1 (Public Request)")
-        price_data = get_prices_public()  # First try public request
-        if not price_data:
-            print("[INFO] Public request failed, trying API 2 (API Key Request)")
-            price_data = get_prices_with_key()  # If public fails, use API key
+        prices = get_prices() or {}
+        eth_usd = prices.get("ethereum", {}).get("usd")
+        btc_usd = prices.get("bitcoin", {}).get("usd")
+        moca_usd = prices.get("mocaverse", {}).get("usd")
+        moca_krw = prices.get("mocaverse", {}).get("krw")
+        nft_floor = get_moca_nft_floor_price_eth()
 
-        eth_usd = price_data.get("ethereum", {}).get("usd", None)
-        moca_usd = price_data.get("mocaverse", {}).get("usd", None)
-        btc_usd = price_data.get("bitcoin", {}).get("usd", None)
-        krw_rate = price_data.get("usd", {}).get("krw", None)
+        if moca_usd:
+            summary["MOCA/USDT"]["price"] = f"{moca_usd:.4f}"
+            if eth_usd:
+                summary["MOCA/ETH"]["price"] = f"{moca_usd / eth_usd:.8f}"
+            if btc_usd:
+                summary["MOCA/BTC"]["price"] = f"{moca_usd / btc_usd:.10f}"
+        if moca_krw:
+            summary["MOCA/KRW"]["price"] = f"{moca_krw:.2f}"
+        if nft_floor:
+            summary["MOCAVERSE NFT FLOOR"]["price"] = f"{nft_floor:.4f} ETH"
+            if eth_usd and moca_usd:
+                summary["MOCA NFT/MOCA"]["price"] = f"{nft_floor * eth_usd / moca_usd:.2f}"
+    except Exception as e:
+        print(f"[ERROR] get_price_summary failed: {type(e).__name__}: {e}")
 
-        parity, nft_floor = calculate_moca_parity(eth_usd, moca_usd)
-
-        # Check if the data is incomplete and fallback to cached data
-        if not all([eth_usd, moca_usd, btc_usd, krw_rate]):
-            print("[WARN] Incomplete API data, using cached summary")
-            if cached:
-                return cached, cached_timestamp or int(time.time())
-            return summary, int(time.time())
-
-        # Fill the summary with the latest price data
-        summary["MOCA/USDT"]["price"] = f"{moca_usd:.4f}"
-        summary["MOCA/ETH"]["price"] = f"{moca_usd / eth_usd:.6f}"
-        summary["MOCA/BTC"]["price"] = f"{moca_usd / btc_usd:.8f}"
-        summary["MOCA/KRW"]["price"] = f"{moca_usd * krw_rate:.2f}"
-        summary["MOCAVERSE NFT FLOOR"]["price"] = f"{nft_floor:.4f} ETH" if nft_floor else "Unavailable"
-        summary["MOCA NFT/MOCA"]["price"] = f"{parity:.2f}" if parity else "Unavailable"
-
-        # Save the updated data to the cache
+    if _has_live_prices(summary):
         save_cache(summary)
         return summary, int(time.time())
-
-    except Exception as e:
-        print(f"[ERROR] get_price_summary failed: {e}")
-        if cached:
-            return cached, cached_timestamp or int(time.time())
+    print("[WARN] No live prices from any provider; serving cached summary")
+    if cached:
+        return cached, cached_timestamp or int(time.time())
     return summary, int(time.time())
+
 
 def get_last_updated_string():
     try:
