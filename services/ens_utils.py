@@ -1,58 +1,58 @@
+import os
+
 from web3 import Web3
 
-def resolve_ens_name(ens_name, provider_url="https://rpc.ankr.com/eth"):
+# Public RPC providers that need no API key (checked Dec 2026).
+# Override with a comma-separated ETH_RPC_URLS env var, e.g. a private RPC.
+DEFAULT_RPC_LIST = [
+    "https://ethereum-rpc.publicnode.com",
+    "https://eth.drpc.org",
+    "https://rpc.mevblocker.io",
+    "https://1rpc.io/eth",
+]
+RPC_LIST = [u.strip() for u in os.getenv("ETH_RPC_URLS", "").split(",") if u.strip()] or DEFAULT_RPC_LIST
+
+
+def resolve_ens_name(ens_name):
     """
-    Resolves an ENS name to an EVM address using Web3.
+    Try to resolve ENS name using multiple public RPC providers.
 
     :param ens_name: str, ENS name (e.g., vitalik.eth)
-    :param provider_url: str, Ethereum RPC URL
-    :return: dict, success status and resolved EVM address or error message
+    :return: dict with success status and address or error message
     """
-    try:
-        # Connect to Ethereum node
-        w3 = Web3(Web3.HTTPProvider(provider_url))
+    for rpc_url in RPC_LIST:
+        try:
+            print(f"[ENS] Trying provider: {rpc_url}")
+            w3 = Web3(Web3.HTTPProvider(rpc_url, request_kwargs={"timeout": 8}))
 
-        # Check if the provider is connected
-        if not w3.provider.is_connected():
-            raise ConnectionError("Unable to connect to Ethereum network.")
+            if not w3.is_connected():
+                print(f"[ENS] Failed to connect: {rpc_url}")
+                continue
 
-        # Activate ENS resolution
-        if not hasattr(w3, 'ens'):
-            raise AttributeError("ENS resolution is not supported by this provider.")
+            resolved = w3.ens.address(ens_name)
+            if resolved:
+                print(f"[ENS] Success with provider: {rpc_url}")
+                return {"success": True, "address": resolved, "provider": rpc_url}
+            print(f"[ENS] Name not found on: {rpc_url}")
 
-        # Resolve ENS to EVM address
-        resolved_address = w3.ens.address(ens_name)
-        if resolved_address:
-            return {"success": True, "address": resolved_address}
-        else:
-            return {"success": False, "error": f"No EVM address found for ENS name: {ens_name}"}
+        except Exception as e:
+            print(f"[ENS] Error using {rpc_url}: {e}")
+            continue
 
-    except Exception as e:
-        return {"success": False, "error": f"Error resolving ENS name: {str(e)}"}
+    return {"success": False, "error": "No provider could resolve ENS."}
 
-def resolve_ens_or_evm_address(input_value, provider_url="https://rpc.ankr.com/eth"):
+
+def resolve_ens_or_evm_address(input_value):
     """
-    Resolves ENS name to EVM address or validates the EVM address if provided.
+    Resolves ENS name or validates EVM address.
 
     :param input_value: str, ENS name (e.g., vitalik.eth) or EVM address
-    :param provider_url: str, Ethereum node provider URL
-    :return: dict, success status and resolved EVM address or error message
+    :return: dict with success status and address or error message
     """
-    try:
-        w3 = Web3(Web3.HTTPProvider(provider_url))
-        if not w3.provider.is_connected():
-            return {"success": False, "error": "Unable to connect to Ethereum network."}
+    if input_value.endswith(".eth"):
+        return resolve_ens_name(input_value)
 
-        # Check if input is an ENS name
-        if input_value.endswith(".eth"):
-            return resolve_ens_name(input_value, provider_url)
+    if Web3.is_address(input_value):
+        return {"success": True, "type": "EVM", "address": input_value}
 
-        # Validate EVM address
-        elif w3.is_address(input_value):
-            return {"success": True, "type": "EVM", "address": input_value}
-
-        # Invalid input
-        return {"success": False, "error": "Invalid input. Please enter a valid ENS name or EVM address."}
-
-    except Exception as e:
-        return {"success": False, "error": f"Error resolving ENS/EVM address: {str(e)}"}
+    return {"success": False, "error": "Invalid ENS or EVM address."}

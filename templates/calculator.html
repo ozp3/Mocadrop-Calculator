@@ -1,0 +1,229 @@
+{% extends "base.html" %}
+
+{% block title %}MocaDrop Calculator{% endblock %}
+{% block page_id %}calculator{% endblock %}
+
+{% block background %}
+         <video autoplay muted loop playsinline class="background-video">
+            <source src="https://www.mocaverse.xyz/static/media/moca-coin-video.5ad6c201f8d5187967cc.mp4" type="video/mp4" />
+         </video>
+{% endblock %}
+
+{% block hero %}
+            <p class="eyebrow">Estimate your MocaDrop rewards</p>
+            <h1 class="hero-title"><span class="shimmer">MOCADROP CALCULATOR</span></h1>
+{% endblock %}
+
+{% block content %}
+         <div class="calc-layout">
+            {% for project in projects %}
+            {% if project.name == token_name %}
+            <section class="lg card project-card reveal" data-lg="card" aria-labelledby="project-title">
+               <div class="project-head">
+                  <div class="project-ident">
+                     <span class="icon-orb"><img src="{{ project.iconUrl }}" alt="Project Icon" width="56" height="56" /></span>
+                     <div>
+                        <p class="label">Project</p>
+                        <h2 id="project-title" class="project-name">{{ project.name }}</h2>
+                     </div>
+                  </div>
+                  <div class="project-ident project-ident--token">
+                     <span class="icon-orb icon-orb--sm"><img src="{{ project.tokenIconUrl }}" alt="Token Icon" width="40" height="40" /></span>
+                     <div>
+                        <p class="label">Token</p>
+                        <p class="token-ticker">Token: {{ project.tokenTicker }}</p>
+                     </div>
+                  </div>
+               </div>
+
+               <form method="get" action="{{ url_for('calculator') }}" class="project-picker">
+                  <label for="project" class="label">Select project</label>
+                  <div class="select-wrap lg lg--pill" data-lg="pill">
+                     <select id="project" name="project" onchange="this.form.submit()" class="field-select">
+                     {% for p in projects %}
+                     <option value="{{ p.name }}" {% if p.name == token_name %}selected{% endif %}>
+                     {{ p.name }} ({{ p.tokenTicker }})
+                     </option>
+                     {% endfor %}
+                     </select>
+                  </div>
+                  <noscript><button type="submit" class="btn">Load</button></noscript>
+               </form>
+
+               <dl class="stats">
+                  <div class="stat">
+                     <dt>Tokens Offered</dt>
+                     <dd>{{ '{:,.0f}'.format(tokens_offered | float) }}</dd>
+                  </div>
+                  {% set sp_clean = total_sp_burnt|string|replace(",", "")|float %}
+                  <div class="stat">
+                     <dt>Total SP Burnt</dt>
+                     <dd>{{ '{:,.0f}'.format(sp_clean) }}</dd>
+                  </div>
+                  <div class="stat">
+                     <dt>Mode</dt>
+                     <dd>
+                        {% if mode == "fixed" %}
+                        <span class="badge badge--pink">Fixed</span>
+                        {% else %}
+                        <span class="badge badge--green">Flexible</span>
+                        {% endif %}
+                     </dd>
+                  </div>
+                  <div class="stat">
+                     <dt>Registration Ends{% if is_ended %} <span class="badge badge--muted">Ended</span>{% endif %}</dt>
+                     <dd class="stat-small">{{ registration_end_date }}</dd>
+                  </div>
+               </dl>
+
+               <!-- About Mode toggle -->
+               <div class="accordion">
+                  <button type="button" class="accordion-btn" aria-expanded="false" aria-controls="mode-info" data-toggle-info="mode-info">
+                     <span>What is <span class="accent">{{ mode|capitalize }}</span> Mode?</span>
+                     <svg class="chev" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M7 10l5 5 5-5z"/></svg>
+                  </button>
+                  <div id="mode-info" class="toggle-info-content">
+                     {% if mode == "fixed" %}
+                     <ol>
+                        <li>Fixed mode rewards participants with tokens based on their staking tier and power.</li>
+                        <li>Tiers are locked at registration via a snapshot, with limited slots of predefined sizes announced upfront—no surprises!</li>
+                        <li>For each tier, the top participants with the highest staking power burns will secure the allocations.</li>
+                        <li>The final staking power required is determined by the minimum staking power burned by the eligible users in your tier. Any excess will be refunded.</li>
+                        <li>If you don’t secure an allocation, your entire staking power burn will be refunded.</li>
+                     </ol>
+                     {% else %}
+                     <ol>
+                        <li>You can register for a Flexible mode project by going into project details and burning your Staking Power Balance. You choose how much you wish to burn!</li>
+                        <li>Some projects may have a minimum and maximum staking power burn requirement for participation.</li>
+                        <li>Allocations are determined dynamically and rewards scale with your staking contribution until the deadline.</li>
+                        <li>Once you have registered, you simply need to wait for token allocation results to be announced.</li>
+                     </ol>
+                     {% endif %}
+                  </div>
+               </div>
+            </section>
+            {% endif %}
+            {% endfor %}
+
+            <section class="lg card reveal" data-lg="card" aria-labelledby="elig-title">
+               <h3 id="elig-title" class="card-title">Eligibility Result</h3>
+               <form method="POST" action="{{ url_for('calculator') }}" class="form-row">
+                  <input type="hidden" name="project" value="{{ token_name }}">
+                  <label for="evm_address" class="label">Enter EVM or ENS Address</label>
+                  <div class="input-row">
+                     <input
+                        type="text"
+                        name="evm_address"
+                        id="evm_address"
+                        class="field"
+                        placeholder="0x... or example.eth"
+                        autocomplete="off"
+                        spellcheck="false"
+                        required
+                        />
+                     <button type="submit" name="fetch_eligibility" class="lg lg--pill btn btn--primary" data-lg="pill">Check Eligibility</button>
+                  </div>
+               </form>
+
+               {% if eligibility %}
+               <div class="result-panel" role="status">
+               {% if eligibility.error %}
+                 <p class="msg msg--error">{{ eligibility.error }}</p>
+               {% elif eligibility.tier and eligibility.tierParticipationCount is not none %}
+                 {% set current_tier = tiers[eligibility.tier - 1] %}
+                 {% set participants = eligibility.tierParticipationCount | int %}
+                 {% set lots = current_tier.lots | int %}
+                 {% set token_allocation = current_tier.tokenAllocation | float %}
+
+                 <p class="addr"><strong>EVM Address:</strong> <span class="mono">{{ request.form.get('evm_address') }}</span></p>
+                 <div class="elig-grid">
+                   <div class="stat">
+                     <span class="stat-k">Tier <span class="accent">{{ eligibility.tier }}</span> Participation Count:</span>
+                     <span class="stat-v accent">
+                       {% set x = participants / lots if lots > 0 else 0 %}
+                       {{ participants }}/{{ lots }}
+                     </span>
+                   </div>
+                   <div class="stat">
+                     {% if x > 0 %}
+                       {% if participants <= lots %}
+                         <span class="stat-k">Expected Allocation:</span>
+                         <span class="stat-v good">
+                           {{ '%.3f' | format(token_allocation / x) }}
+                         </span>
+                       {% else %}
+                         <span class="stat-k">Expected Allocation:</span>
+                         <span class="stat-v good">
+                           {{ '%.3f' | format(token_allocation) }}
+                         </span>
+                       {% endif %}
+                     {% else %}
+                       <span class="stat-v accent">No participants</span>
+                     {% endif %}
+                   </div>
+                 </div>
+                 {% if last_updated %}
+                   <p class="updated">Last update: {{ last_updated }}</p>
+                 {% endif %}
+               {% else %}
+                 <p class="addr"><strong>EVM Address:</strong> <span class="mono">{{ request.form.get('evm_address') }}</span></p>
+                 <p class="msg msg--warn">Not eligible for this project.</p>
+               {% endif %}
+               </div>
+               {% endif %}
+            </section>
+
+            {% if mode == "flexible" %}
+            <section class="lg card reveal" data-lg="card" aria-labelledby="flex-title">
+               <h3 id="flex-title" class="card-title">Reward Calculator</h3>
+               <form method="post" action="{{ url_for('result') }}" class="calc-form">
+                  <input type="hidden" name="project" value="{{ token_name }}" />
+                  <div class="field-group">
+                     <label for="sp_burned" class="label">Your SP Burned:</label>
+                     <input type="number" id="sp_burned" name="sp_burned" class="field" step="any" min="0" placeholder="Enter SP" inputmode="decimal" required />
+                  </div>
+                  <div class="field-group">
+                     <label for="custom_price" class="label">Custom Token Price ($):</label>
+                     <input type="number" id="custom_price" name="custom_price" class="field" step="any" min="0" placeholder="Enter price" inputmode="decimal" required />
+                  </div>
+                  <button type="submit" name="calculate_flexible" class="lg lg--pill btn btn--primary btn--wide" data-lg="pill">Calculate</button>
+               </form>
+            </section>
+            {% endif %}
+            {% if mode == "fixed" %}
+            <section class="lg card tier-info reveal" data-lg="card" aria-labelledby="tier-title">
+               <form method="post" class="calc-form calc-form--inline">
+                  <div class="field-group">
+                     <label for="custom_price" class="label">Custom Token Price ($):</label>
+                     <input type="number" id="custom_price" name="custom_price" class="field" step="any" min="0" placeholder="Enter price" inputmode="decimal" />
+                  </div>
+                  <button type="submit" name="calculate_fixed" class="lg lg--pill btn btn--primary" data-lg="pill">Calculate</button>
+               </form>
+               <h3 id="tier-title" class="card-title">Tier Information</h3>
+               <div class="tier-grid">
+                  {% for tier in tiers %}
+                  <article class="tier-card">
+                     <p class="tier-name">Tier {{ tier.tier }}</p>
+                     <p><span class="k">Min SP Required:</span> <span class="v">{{ '{:,.2f}'.format(tier.minPower | float) }}</span></p>
+                     <p><span class="k">Total Slots:</span> <span class="v">{{ tier.lots }}</span></p>
+                     <p class="tokens-per-slot">
+                        <span class="k">Tokens per Slot:</span> <strong>{{ '{:,.3f}'.format(tier.tokenAllocation | float) }}</strong>
+                     </p>
+                     {% if tier.expected_reward %}
+                     <p class="custom-price">
+                        <span class="k">Custom Token Price ($):</span> <strong>{{ '%.2f'|format(custom_price) }}</strong>
+                     </p>
+                     <p class="expected-reward">
+                        <span class="k">Expected Reward ($):</span> <strong>{{ '%.2f'|format(tier.expected_reward) }}</strong>
+                     </p>
+                     {% endif %}
+                  </article>
+                  {% endfor %}
+               </div>
+            </section>
+            {% endif %}
+            {% if error %}
+            <p class="msg msg--error error" role="alert">{{ error }}</p>
+            {% endif %}
+         </div>
+{% endblock %}
